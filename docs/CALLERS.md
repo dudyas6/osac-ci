@@ -32,6 +32,14 @@ Call each one by a full commit SHA of an osac-ci release, with the tag in a comm
 `osac-project/osac-ci/.github/workflows/e2e-pr-decide.yml@<40 hex digits>  # v1.2.0`. Pass the app key explicitly:
 `secrets: { OSAC_CI_APP_PRIVATE_KEY: ${{ secrets.OSAC_CI_APP_PRIVATE_KEY }} }`, never `secrets: inherit`.
 
+### Republishing a completed suite result
+
+If a suite has finished but its line still says `Running`, find the failed reporting job for the same commit.
+In Actions, rerun **Add up the suite that ended** for a dispatched suite or **Record the result** for the caller run.
+Use the reporting job's **Re-run job** menu so the completed suite is reused. After the retry, compare the suite
+line and required `E2E` check with the recorded results for that commit. If reporting still fails, capture the
+run and attempt, API error and GitHub request ID from the reporting log.
+
 ## The caller of the pull request flow (`.github/workflows/e2e-pr.yml`)
 
 ```yaml

@@ -22,9 +22,11 @@ API_ROOT = "https://api.github.com"
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DEFAULT_PER_PAGE = 100
 MAX_PAGES = 50  # same cap as the legacy readiness script, to avoid looping on a bad pagination answer
-READ_ATTEMPTS = 3  # a GET that fails in transit or with a gateway error is tried this many times in all
+READ_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({502, 503, 504})
 RETRY_DELAY = 1.0  # seconds before the second try; doubled before the third
+RATE_LIMIT_DELAY = 60.0  # GitHub's minimum wait when it sends no retry time for a secondary limit
+MAX_RATE_LIMIT_DELAY = 120.0  # leave time for the rest of the reporting job
 
 
 class GitHubError(RuntimeError):
@@ -80,7 +82,8 @@ def check_repo(repo: str) -> str:
 def get(client: GitHubClient, path: str, params: Mapping[str, str] | None = None) -> Any:
     response = client.request("GET", path, params=params)
     if not 200 <= response.status < 300:
-        raise GitHubError(response.status, f"GET {path}")
+        details = _read_error_details(response) if response.status in (403, 429) else ""
+        raise GitHubError(response.status, f"GET {path}{details}")
     return response.data
 
 
@@ -164,15 +167,23 @@ class HttpClient:
         # suite for an hour.
         attempts = READ_ATTEMPTS if method == "GET" else 1
         for attempt in range(1, attempts + 1):
+            delay = RETRY_DELAY * 2 ** (attempt - 1)
             try:
                 response = self._send(request, f"{method} {path}")
             except GitHubError:
                 if attempt == attempts:
                     raise
             else:
-                if response.status not in RETRY_STATUSES or attempt == attempts:
+                if attempt == attempts:
                     return response
-            self._sleep(RETRY_DELAY * 2 ** (attempt - 1))
+                if _rate_limited(response):
+                    cooldown = _rate_limit_cooldown(response.headers, RATE_LIMIT_DELAY * 2 ** (attempt - 1))
+                    if cooldown is None or cooldown > MAX_RATE_LIMIT_DELAY:
+                        return response
+                    delay = cooldown
+                elif response.status not in RETRY_STATUSES:
+                    return response
+            self._sleep(delay)
         raise AssertionError("unreachable")  # pragma: no cover - the last attempt returns or raises
 
     def _send(self, request: urllib.request.Request, what: str) -> Response:
@@ -190,6 +201,47 @@ class HttpClient:
         # HTTPException, not an OSError, so it is named here. The outer try also covers reading an error answer.
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise TransportError(f"{what}: {type(exc).__name__}") from exc
+
+
+def _response_message(response: Response) -> str:
+    message = response.data.get("message") if isinstance(response.data, dict) else None
+    return message.lower() if isinstance(message, str) else ""
+
+
+def _rate_limited(response: Response) -> bool:
+    return response.status == 429 or (
+        response.status == 403
+        and (
+            "retry-after" in response.headers
+            or response.headers.get("x-ratelimit-remaining") == "0"
+            or re.search(r"secondary rate limit|rate limit exceeded", _response_message(response)) is not None
+        )
+    )
+
+
+def _rate_limit_cooldown(headers: Mapping[str, str], fallback: float) -> float | None:
+    if (retry_after := headers.get("retry-after")) is not None:
+        return max(1.0, int(retry_after)) if re.fullmatch(r"[0-9]{1,10}", retry_after) else None
+    if headers.get("x-ratelimit-remaining") == "0":
+        reset = headers.get("x-ratelimit-reset", "")
+        return max(1.0, int(reset) - time.time() + 1) if re.fullmatch(r"[0-9]{1,10}", reset) else None
+    return fallback
+
+
+def _read_error_details(response: Response) -> str:
+    # Log only known reasons and allowlisted headers. GitHub can echo caller-provided text in errors.
+    details = []
+    if _rate_limited(response):
+        details.append("rate limited")
+    elif "resource not accessible by integration" in _response_message(response):
+        details.append("resource not accessible by integration")
+    request_id = response.headers.get("x-github-request-id", "")
+    if re.fullmatch(r"[0-9a-fA-F:]{1,80}", request_id):
+        details.append(f"x-github-request-id={request_id}")
+    for name in ("retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"):
+        if re.fullmatch(r"[0-9]{1,10}", value := response.headers.get(name, "")):
+            details.append(f"{name}={value}")
+    return f" ({', '.join(details)})" if details else ""
 
 
 def _headers(raw: Any) -> dict[str, str]:

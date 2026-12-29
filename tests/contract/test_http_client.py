@@ -8,11 +8,12 @@ import io
 import json
 import urllib.error
 import urllib.request
+from email.message import Message
 from typing import Any
 
 import pytest
 
-from osac_ci.github.api import GitHubError, HttpClient, TransportError
+from osac_ci.github.api import GitHubError, HttpClient, TransportError, get
 
 pytestmark = pytest.mark.contract
 
@@ -178,7 +179,7 @@ def test_a_write_whose_answer_is_cut_short_still_makes_one_attempt() -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 429, 500])
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 500])
 def test_an_answer_that_is_not_a_gateway_error_is_never_tried_again(status: int) -> None:
     opener, seen = _flaky(status, "ok")
     waits: list[float] = []
@@ -196,6 +197,72 @@ def test_a_write_is_never_tried_again(failure: object) -> None:
 
 
 # ---- rate limit ---------------------------------------------------------------------------------------------------
+
+
+def _http_error(status: int, message: str = "", **headers: str) -> urllib.error.HTTPError:
+    response_headers = Message()
+    for name, value in headers.items():
+        response_headers[name.replace("_", "-")] = value
+    body = io.BytesIO(json.dumps({"message": message}).encode())
+    return urllib.error.HTTPError("https://api.github.com/x", status, "error", response_headers, body)
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_a_rate_limited_read_honors_retry_after(status: int) -> None:
+    opener, seen = _flaky(_http_error(status, Retry_After="8"), "ok")
+    waits: list[float] = []
+    assert get(_client(opener, waits), "/repos/o/r/actions/runs/1") == {"ok": True}
+    assert len(seen) == 2 and waits == [8.0]
+
+
+def test_a_secondary_rate_limit_backs_off_and_stops_after_three_tries() -> None:
+    opener, seen = _flaky(*[_http_error(403, "You have exceeded a secondary rate limit.") for _ in range(3)])
+    waits: list[float] = []
+    with pytest.raises(GitHubError, match="HTTP 403.*rate limited"):
+        get(_client(opener, waits), "/repos/o/r/commits/abc/check-runs")
+    assert len(seen) == 3 and waits == [60.0, 120.0]
+
+
+def test_a_primary_rate_limit_waits_until_after_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("osac_ci.github.api.time.time", lambda: 1700000000.25)
+    opener, seen = _flaky(_http_error(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000005"), "ok")
+    waits: list[float] = []
+    assert _client(opener, waits).request("GET", "/x").status == 200
+    assert len(seen) == 2 and waits == [5.75]
+
+
+@pytest.mark.parametrize("retry_after", ["600", "invalid"])
+def test_a_read_does_not_retry_before_github_allows_it(retry_after: str) -> None:
+    opener, seen = _flaky(_http_error(429, Retry_After=retry_after))
+    waits: list[float] = []
+    assert _client(opener, waits).request("GET", "/x").status == 429
+    assert len(seen) == 1 and waits == []
+
+
+def test_a_rate_limited_write_is_never_retried() -> None:
+    opener, seen = _flaky(_http_error(429, Retry_After="8"))
+    waits: list[float] = []
+    assert _client(opener, waits).request("POST", "/x", body={}).status == 429
+    assert len(seen) == 1 and waits == []
+
+
+def test_a_forbidden_read_reports_safe_diagnostics_without_retrying() -> None:
+    error = _http_error(
+        403,
+        "Resource not accessible by integration (caller-provided text)",
+        X_GitHub_Request_Id="A123:4567:89AB:CDEF",
+        X_RateLimit_Remaining="4321",
+        X_RateLimit_Reset="unexpected text",
+    )
+    opener, seen = _flaky(error)
+    waits: list[float] = []
+    with pytest.raises(GitHubError) as caught:
+        get(_client(opener, waits), "/repos/o/r/commits/abc/check-runs")
+    assert str(caught.value) == (
+        "GitHub API error (HTTP 403): GET /repos/o/r/commits/abc/check-runs "
+        "(resource not accessible by integration, x-github-request-id=A123:4567:89AB:CDEF, x-ratelimit-remaining=4321)"
+    )
+    assert len(seen) == 1 and waits == []
 
 
 class _WithHeaders(_Raw):
