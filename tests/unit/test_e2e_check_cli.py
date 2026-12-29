@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from test_e2e_check import REPO, RUN, SHA, URL, World, entry
@@ -87,15 +88,22 @@ def test_a_refused_write_exits_3_and_says_so(
     assert "Resource not accessible" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("suite_lines", [False, True])
 def test_finish_records_the_result_as_the_e2e_status(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], suite_lines: bool
 ) -> None:
     world = World()
-    monkeypatch.setattr(cli, "build_client", lambda **_: world)
-    args = ["e2e-finish", "--repo", REPO, "--sha", SHA, "--result", "failure", "--run-url", URL, "--detail", "caas"]
+    build_client = Mock(return_value=world)
+    monkeypatch.setattr(cli, "build_client", build_client)
+    result = "success" if suite_lines else "failure"
+    args = ["e2e-finish", "--repo", REPO, "--sha", SHA, "--result", result, "--run-url", URL, "--detail", "caas"]
+    if suite_lines:
+        args.extend(["--suite-checks", '{"caas":"E2E / CaaS"}'])
     assert cli.main(args) == 0
-    assert (world.newest()["state"], world.newest()["description"]) == ("failure", "Failed: caas")
-    assert world.newest()["target_url"] == URL and "E2E status: failure" in capsys.readouterr().out
+    build_client.assert_called_once_with(retry_rate_limits=suite_lines)
+    title = "Passed: caas" if suite_lines else "Failed: caas"
+    assert (world.newest()["state"], world.newest()["description"]) == (result, title)
+    assert world.newest()["target_url"] == URL and f"E2E status: {result}" in capsys.readouterr().out
 
 
 def test_finish_rejects_a_result_the_check_cannot_have() -> None:

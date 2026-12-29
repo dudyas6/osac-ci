@@ -108,7 +108,7 @@ def _flaky(*steps: object) -> tuple[Any, list[urllib.request.Request]]:
 
 
 def _client(opener: Any, waits: list[float]) -> HttpClient:
-    return HttpClient("tok-123", opener=opener, sleep=waits.append)
+    return HttpClient("tok-123", opener=opener, sleep=waits.append, retry_rate_limits=True)
 
 
 def test_a_read_that_drops_is_tried_again_and_waits_longer_each_time() -> None:
@@ -223,9 +223,27 @@ def test_a_secondary_rate_limit_backs_off_and_stops_after_three_tries() -> None:
     assert len(seen) == 3 and waits == [60.0, 120.0]
 
 
+def test_the_default_client_leaves_rate_limit_retries_to_its_caller() -> None:
+    opener, seen = _flaky(_http_error(429, Retry_After="8"), "ok")
+    waits: list[float] = []
+    client = HttpClient("tok-123", opener=opener, sleep=waits.append)
+    assert client.request("GET", "/x").status == 429
+    assert len(seen) == 1 and waits == []
+
+
 def test_a_primary_rate_limit_waits_until_after_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("osac_ci.github.api.time.time", lambda: 1700000000.25)
     opener, seen = _flaky(_http_error(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000005"), "ok")
+    waits: list[float] = []
+    assert _client(opener, waits).request("GET", "/x").status == 200
+    assert len(seen) == 2 and waits == [5.75]
+
+
+def test_waiting_for_both_rate_limit_headers_uses_the_later_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("osac_ci.github.api.time.time", lambda: 1700000000.25)
+    opener, seen = _flaky(
+        _http_error(403, Retry_After="2", X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000005"), "ok"
+    )
     waits: list[float] = []
     assert _client(opener, waits).request("GET", "/x").status == 200
     assert len(seen) == 2 and waits == [5.75]

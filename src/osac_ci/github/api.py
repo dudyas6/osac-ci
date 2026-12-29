@@ -113,6 +113,7 @@ class HttpClient:
         token: str,
         *,
         anonymous: bool = False,
+        retry_rate_limits: bool = False,
         root: str = API_ROOT,
         timeout: float = 30.0,
         opener: Callable[..., Any] = urllib.request.urlopen,
@@ -121,6 +122,7 @@ class HttpClient:
         if not token and not anonymous:
             raise ValueError("a GitHub token is required")
         self._token = token
+        self._retry_rate_limits = retry_rate_limits
         self._root = root.rstrip("/")
         self._timeout = timeout
         self._opener = opener
@@ -176,7 +178,7 @@ class HttpClient:
             else:
                 if attempt == attempts:
                     return response
-                if _rate_limited(response):
+                if self._retry_rate_limits and _rate_limited(response):
                     cooldown = _rate_limit_cooldown(response.headers, RATE_LIMIT_DELAY * 2 ** (attempt - 1))
                     if cooldown is None or cooldown > MAX_RATE_LIMIT_DELAY:
                         return response
@@ -220,12 +222,17 @@ def _rate_limited(response: Response) -> bool:
 
 
 def _rate_limit_cooldown(headers: Mapping[str, str], fallback: float) -> float | None:
+    delay = 0.0
     if (retry_after := headers.get("retry-after")) is not None:
-        return max(1.0, int(retry_after)) if re.fullmatch(r"[0-9]{1,10}", retry_after) else None
+        if not re.fullmatch(r"[0-9]{1,10}", retry_after):
+            return None
+        delay = max(1.0, int(retry_after))
     if headers.get("x-ratelimit-remaining") == "0":
         reset = headers.get("x-ratelimit-reset", "")
-        return max(1.0, int(reset) - time.time() + 1) if re.fullmatch(r"[0-9]{1,10}", reset) else None
-    return fallback
+        if not re.fullmatch(r"[0-9]{1,10}", reset):
+            return None
+        delay = max(1.0, delay, int(reset) - time.time() + 1)
+    return delay or fallback
 
 
 def _read_error_details(response: Response) -> str:
