@@ -113,8 +113,8 @@ def test_the_command_goes_on_without_any_token_for_a_public_repository(
     class Anonymous(FakeGitHub):
         pass
 
-    def fake_http_client(token: str, *, anonymous: bool = False, retry_rate_limits: bool = False) -> FakeGitHub:
-        assert not retry_rate_limits
+    def fake_http_client(token: str, *, anonymous: bool = False, retry_rejected_reads: bool = False) -> FakeGitHub:
+        assert not retry_rejected_reads
         seen.update(token=token, anonymous=anonymous)
         return fake_with(run(encode(FACTS, SHA)))
 
@@ -127,8 +127,8 @@ def test_with_a_token_the_command_uses_it(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("GH_TOKEN", "tok")
     seen: dict[str, Any] = {}
 
-    def fake_http_client(token: str, *, anonymous: bool = False, retry_rate_limits: bool = False) -> FakeGitHub:
-        assert not retry_rate_limits
+    def fake_http_client(token: str, *, anonymous: bool = False, retry_rejected_reads: bool = False) -> FakeGitHub:
+        assert not retry_rejected_reads
         seen.update(token=token, anonymous=anonymous)
         return fake_with()
 

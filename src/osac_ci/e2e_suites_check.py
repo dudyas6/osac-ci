@@ -255,8 +255,8 @@ def track(
             ended = poll()
         except GitHubError as exc:
             # One read that fails in transit is no reason to stop following a run that lasts an hour (the client has
-            # already tried it again). Leave a refusal that the client still returns visible. A write that failed is
-            # not repeated by going round again, and a failure at the deadline gives way to its return.
+            # already tried it again); a refusal (a status below 500) is an answer, and the same on every try. A write
+            # that failed is not repeated by going round again, and a failure at the deadline gives way to its return.
             failures += 1
             transient = isinstance(exc, TransportError) or exc.status in TRANSIENT  # not too many pages: it stays so
             if writing or not transient or failures > TOLERATED_FAILURES:

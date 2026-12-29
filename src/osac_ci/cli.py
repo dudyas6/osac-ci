@@ -148,16 +148,16 @@ def build_approve_client() -> GitHubClient:
     return HttpClient(token)
 
 
-def build_client(*, anonymous_ok: bool = False, retry_rate_limits: bool = False) -> GitHubClient:
+def build_client(*, anonymous_ok: bool = False, retry_rejected_reads: bool = False) -> GitHubClient:
     """The real client, with the token taken from the environment (never from an argument or a file).
 
     ``anonymous_ok`` lets a command that reads public data only go on without one; the rate limit is then GitHub's low
     one for unauthenticated requests, and a private repository answers "not found"."""
     for name in TOKEN_ENV:
         if token := os.environ.get(name):
-            return HttpClient(token, retry_rate_limits=retry_rate_limits)
+            return HttpClient(token, retry_rejected_reads=retry_rejected_reads)
     if anonymous_ok:
-        return HttpClient("", anonymous=True, retry_rate_limits=retry_rate_limits)
+        return HttpClient("", anonymous=True, retry_rejected_reads=retry_rejected_reads)
     raise SystemExit(f"error: set one of {' or '.join(TOKEN_ENV)} (for example GH_TOKEN=$(gh auth token))")
 
 
@@ -753,7 +753,7 @@ def _e2e_report(args: argparse.Namespace) -> int:
 
 def _e2e_suites(args: argparse.Namespace) -> int:
     try:
-        client = build_client(retry_rate_limits=True)
+        client = build_client(retry_rejected_reads=True)
         if args.command == "e2e-suites-track":
             ids = e2e_suites_check.track(
                 client, args.repo, args.sha, args.run_id, args.run_url,
@@ -902,7 +902,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "e2e-suite-ended":
         try:
             said = e2e_dispatch.suite_ended(
-                build_client(retry_rate_limits=True),
+                build_client(retry_rejected_reads=True),
                 args.repo,
                 args.run_id,
                 args.title,
@@ -1018,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     "E2E by hand: "
                     + e2e_check.finish_by_hand(
-                        build_client(retry_rate_limits=True), args.repo, args.sha, selected, args.run_url, args.kind
+                        build_client(retry_rejected_reads=True), args.repo, args.sha, selected, args.run_url, args.kind
                     )
                 )
                 return 0
@@ -1030,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--dispatched must be a JSON list")
             finisher = e2e_check.finish_with_dispatched if dispatched else e2e_check.finish_from_lines
             # A merge-queue caller passes its final verdict without PR suite lines and has its own retry budget.
-            client = build_client(retry_rate_limits=bool(suite_checks or dispatched))
+            client = build_client(retry_rejected_reads=bool(suite_checks or dispatched))
             said = finisher(
                 client, args.repo, args.sha, args.result, args.run_url, args.detail, suite_checks, args.kind
             )

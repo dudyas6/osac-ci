@@ -100,7 +100,7 @@ def test_finish_records_the_result_as_the_e2e_status(
     if suite_lines:
         args.extend(["--suite-checks", '{"caas":"E2E / CaaS"}'])
     assert cli.main(args) == 0
-    build_client.assert_called_once_with(retry_rate_limits=suite_lines)
+    build_client.assert_called_once_with(retry_rejected_reads=suite_lines)
     title = "Passed: caas" if suite_lines else "Failed: caas"
     assert (world.newest()["state"], world.newest()["description"]) == (result, title)
     assert world.newest()["target_url"] == URL and f"E2E status: {result}" in capsys.readouterr().out

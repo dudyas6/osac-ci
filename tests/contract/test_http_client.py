@@ -107,8 +107,8 @@ def _flaky(*steps: object) -> tuple[Any, list[urllib.request.Request]]:
     return opener, seen
 
 
-def _client(opener: Any, waits: list[float]) -> HttpClient:
-    return HttpClient("tok-123", opener=opener, sleep=waits.append, retry_rate_limits=True)
+def _client(opener: Any, waits: list[float], *, reporting: bool = False) -> HttpClient:
+    return HttpClient("tok-123", opener=opener, sleep=waits.append, retry_rejected_reads=reporting)
 
 
 def test_a_read_that_drops_is_tried_again_and_waits_longer_each_time() -> None:
@@ -179,7 +179,7 @@ def test_a_write_whose_answer_is_cut_short_still_makes_one_attempt() -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 500])
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 429, 500])
 def test_an_answer_that_is_not_a_gateway_error_is_never_tried_again(status: int) -> None:
     opener, seen = _flaky(status, "ok")
     waits: list[float] = []
@@ -196,7 +196,7 @@ def test_a_write_is_never_tried_again(failure: object) -> None:
     assert len(seen) == 1 and waits == []
 
 
-# ---- rate limit ---------------------------------------------------------------------------------------------------
+# ---- reporting rejects and rate limits -----------------------------------------------------------------------------
 
 
 def _http_error(status: int, message: str = "", **headers: str) -> urllib.error.HTTPError:
@@ -207,36 +207,21 @@ def _http_error(status: int, message: str = "", **headers: str) -> urllib.error.
     return urllib.error.HTTPError("https://api.github.com/x", status, "error", response_headers, body)
 
 
-@pytest.mark.parametrize("status", [403, 429])
-def test_a_rate_limited_read_honors_retry_after(status: int) -> None:
-    opener, seen = _flaky(_http_error(status, Retry_After="8"), "ok")
+@pytest.mark.parametrize(("status", "headers", "delay"), [(403, {}, 60.0), (429, {"Retry_After": "8"}, 8.0)])
+def test_reporting_recovers_after_a_rejected_read(status: int, headers: dict[str, str], delay: float) -> None:
+    path = "/repos/o/r/actions/runs/1"
+    opener, seen = _flaky(_http_error(status, **headers), "ok")
     waits: list[float] = []
-    assert get(_client(opener, waits), "/repos/o/r/actions/runs/1") == {"ok": True}
-    assert len(seen) == 2 and waits == [8.0]
+    assert get(_client(opener, waits, reporting=True), path) == {"ok": True}
+    assert [req.full_url for req in seen] == [f"https://api.github.com{path}"] * 2 and waits == [delay]
 
 
-def test_a_secondary_rate_limit_backs_off_and_stops_after_three_tries() -> None:
-    opener, seen = _flaky(*[_http_error(403, "You have exceeded a secondary rate limit.") for _ in range(3)])
+def test_reporting_retries_a_rejected_read_only_once() -> None:
+    opener, seen = _flaky(_http_error(403), _http_error(403), "ok")
     waits: list[float] = []
-    with pytest.raises(GitHubError, match="HTTP 403.*rate limited"):
-        get(_client(opener, waits), "/repos/o/r/commits/abc/check-runs")
-    assert len(seen) == 3 and waits == [60.0, 120.0]
-
-
-def test_the_default_client_leaves_rate_limit_retries_to_its_caller() -> None:
-    opener, seen = _flaky(_http_error(429, Retry_After="8"), "ok")
-    waits: list[float] = []
-    client = HttpClient("tok-123", opener=opener, sleep=waits.append)
-    assert client.request("GET", "/x").status == 429
-    assert len(seen) == 1 and waits == []
-
-
-def test_a_primary_rate_limit_waits_until_after_the_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("osac_ci.github.api.time.time", lambda: 1700000000.25)
-    opener, seen = _flaky(_http_error(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000005"), "ok")
-    waits: list[float] = []
-    assert _client(opener, waits).request("GET", "/x").status == 200
-    assert len(seen) == 2 and waits == [5.75]
+    with pytest.raises(GitHubError, match="HTTP 403"):
+        get(_client(opener, waits, reporting=True), "/repos/o/r/commits/abc/check-runs")
+    assert len(seen) == 2 and waits == [60.0]
 
 
 def test_waiting_for_both_rate_limit_headers_uses_the_later_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,41 +230,29 @@ def test_waiting_for_both_rate_limit_headers_uses_the_later_deadline(monkeypatch
         _http_error(403, Retry_After="2", X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000005"), "ok"
     )
     waits: list[float] = []
-    assert _client(opener, waits).request("GET", "/x").status == 200
+    assert _client(opener, waits, reporting=True).request("GET", "/x").status == 200
     assert len(seen) == 2 and waits == [5.75]
 
 
-@pytest.mark.parametrize("retry_after", ["600", "invalid"])
-def test_a_read_does_not_retry_before_github_allows_it(retry_after: str) -> None:
-    opener, seen = _flaky(_http_error(429, Retry_After=retry_after))
+@pytest.mark.parametrize(
+    ("method", "reporting", "retry_after"),
+    [("GET", False, "8"), ("POST", True, "8"), ("GET", True, "600"), ("GET", True, "invalid")],
+)
+def test_a_rejected_request_outside_the_retry_budget_is_returned(
+    method: str, reporting: bool, retry_after: str
+) -> None:
+    opener, seen = _flaky(_http_error(429, Retry_After=retry_after), "ok")
     waits: list[float] = []
-    assert _client(opener, waits).request("GET", "/x").status == 429
+    assert _client(opener, waits, reporting=reporting).request(method, "/x").status == 429
     assert len(seen) == 1 and waits == []
 
 
-def test_a_rate_limited_write_is_never_retried() -> None:
-    opener, seen = _flaky(_http_error(429, Retry_After="8"))
-    waits: list[float] = []
-    assert _client(opener, waits).request("POST", "/x", body={}).status == 429
-    assert len(seen) == 1 and waits == []
-
-
-def test_a_forbidden_read_reports_safe_diagnostics_without_retrying() -> None:
-    error = _http_error(
-        403,
-        "Resource not accessible by integration (caller-provided text)",
-        X_GitHub_Request_Id="A123:4567:89AB:CDEF",
-        X_RateLimit_Remaining="4321",
-        X_RateLimit_Reset="unexpected text",
-    )
+def test_reporting_stops_on_a_permission_error_and_keeps_the_request_id() -> None:
+    error = _http_error(403, "Resource not accessible by integration", X_GitHub_Request_Id="A123:4567:89AB:CDEF")
     opener, seen = _flaky(error)
     waits: list[float] = []
-    with pytest.raises(GitHubError) as caught:
-        get(_client(opener, waits), "/repos/o/r/commits/abc/check-runs")
-    assert str(caught.value) == (
-        "GitHub API error (HTTP 403): GET /repos/o/r/commits/abc/check-runs "
-        "(resource not accessible by integration, x-github-request-id=A123:4567:89AB:CDEF, x-ratelimit-remaining=4321)"
-    )
+    with pytest.raises(GitHubError, match="HTTP 403.*x-github-request-id=A123:4567:89AB:CDEF"):
+        get(_client(opener, waits, reporting=True), "/repos/o/r/commits/abc/check-runs")
     assert len(seen) == 1 and waits == []
 
 
