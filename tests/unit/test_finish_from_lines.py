@@ -236,7 +236,7 @@ def test_the_action_passes_the_dispatched_suites_only_with_the_lines() -> None:
 @pytest.fixture
 def seen(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     called: dict[str, str] = {}
-    monkeypatch.setattr(cli, "build_client", lambda: object())
+    monkeypatch.setattr(cli, "build_client", lambda **_: object())
     for name in ("finish_from_lines", "finish_with_dispatched"):
         monkeypatch.setattr(e2e_check, name, lambda *a, _n=name, **k: called.setdefault("by", _n) and "ok")
     return called
